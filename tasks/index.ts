@@ -32,6 +32,24 @@ const templateTasks: HardhatPlugin = definePlugin({
       })
       .setAction(() => import('./actions/decrement.js'))
       .build(),
+    emptyTask(['vault'], 'Interact with a deployed AurenShieldVault contract').build(),
+    task(['vault', 'submit-holdings'], 'Encrypts and submits portfolio holdings to the vault')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addPositionalArgument({
+        name: 'amounts',
+        description: 'Comma-separated non-negative integer amounts matching vault asset order',
+      })
+      .setAction(() => import('./actions/submit-holdings.js'))
+      .build(),
+    task(['vault', 'decrypt-holdings'], 'Decrypts portfolio holdings from the vault')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addOption({
+        name: 'account',
+        description: 'Account whose holdings to read (defaults to first wallet)',
+        defaultValue: '',
+      })
+      .setAction(() => import('./actions/decrypt-holdings.js'))
+      .build(),
   ],
 });
 
