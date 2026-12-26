@@ -50,6 +50,49 @@ const templateTasks: HardhatPlugin = definePlugin({
       })
       .setAction(() => import('./actions/decrypt-holdings.js'))
       .build(),
+    task(['vault', 'set-prices'], 'Sets public scaled asset prices on the vault')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addPositionalArgument({
+        name: 'prices',
+        description: 'Comma-separated positive integer prices (scaled by 1e6) matching vault asset order',
+      })
+      .setAction(() => import('./actions/set-prices.js'))
+      .build(),
+    task(['vault', 'push-prices'], 'Fetches tokenized-stock prices from Binance public API and pushes them onchain')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addOption({
+        name: 'quote',
+        description: 'Quote asset suffix for Binance pairs (defaults to USDT)',
+        defaultValue: 'USDT',
+      })
+      .addOption({
+        name: 'symbolMap',
+        description: 'Optional overrides in SYMBOL=PAIR format, comma-separated (e.g. NVDAB=NVDAUSDT)',
+        defaultValue: '',
+      })
+      .setAction(() => import('./actions/push-prices.js'))
+      .build(),
+    task(['vault', 'set-scenarios'], 'Sets the 3 stress-test drawdown scenarios (basis points) on the vault')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addPositionalArgument({
+        name: 'scenarios',
+        description: 'Three semicolon-separated vectors of comma-separated bps shocks (0..10000)',
+      })
+      .setAction(() => import('./actions/set-scenarios.js'))
+      .build(),
+    task(['vault', 'compute-risk'], 'Computes and decrypts portfolio value, 3 stress-test losses, and concentration')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .setAction(() => import('./actions/compute-risk.js'))
+      .build(),
+    task(['vault', 'check-concentration'], 'Checks whether any position exceeds threshold bps of total value')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addPositionalArgument({
+        name: 'thresholdBps',
+        description: 'Concentration threshold in basis points (0..10000, e.g. 4000 for 40%)',
+        type: ArgumentType.INT,
+      })
+      .setAction(() => import('./actions/check-concentration.js'))
+      .build(),
   ],
 });
 

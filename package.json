@@ -38,6 +38,7 @@
     "deploy:bsc-testnet:counter": "hardhat ignition deploy --network bscTestnet --deployment-id counter-bsc-testnet ignition/modules/FHECounter.ts",
     "deploy:vault:localhost": "hardhat ignition deploy --network localhost ignition/modules/AurenShieldVault.ts",
     "deploy:vault:bsc-testnet": "hardhat ignition deploy --network bscTestnet --deployment-id vault-bsc-testnet ignition/modules/AurenShieldVault.ts",
+    "prices:fetch": "hardhat run scripts/fetch-prices.ts",
     "lint": "npm run lint:ts && npm run prettier:check",
     "lint:ts": "eslint .",
     "prettier:check": "prettier --check \"**/*.{js,json,md,ts,yml}\"",

@@ -168,4 +168,343 @@ void describe('AurenShieldVault', async function () {
     await assert.rejects(() => vault.read.assetSymbol([3n]), /InvalidAssetId/);
     await assert.rejects(() => vault.read.getHolding([alice.account.address, 3n]), /InvalidAssetId/);
   });
+
+  void it('allows only owner to configure prices, scenarios, and concentration threshold', async function () {
+    const vault = await deployVault();
+
+    assert.equal((await vault.read.owner()).toLowerCase(), alice.account.address.toLowerCase());
+    assert.equal(await vault.read.pricesSet(), false);
+    assert.equal(await vault.read.scenariosSet(), false);
+    assert.equal(await vault.read.concentrationThresholdBps(), 4_000);
+
+    const prices = [135_500_000n, 225_000_000n, 250_000_000n] as const;
+    const priceTx = await vault.write.setPrices([[...prices]], { account: alice.account });
+    const priceReceipt = await publicClient.waitForTransactionReceipt({ hash: priceTx });
+
+    assert.equal(await vault.read.pricesSet(), true);
+    assert.ok((await vault.read.pricesUpdatedAt()) > 0n);
+    assert.deepEqual(await vault.read.getPrices(), [...prices]);
+
+    const priceEvents = parseEventLogs({ abi: vault.abi, logs: priceReceipt.logs, eventName: 'PricesUpdated' });
+    assert.equal(priceEvents.length, 1);
+    assert.deepEqual(priceEvents[0].args.prices, [...prices]);
+
+    const scenarios = [
+      [2_000, 1_500, 2_500],
+      [3_500, 3_000, 4_500],
+      [5_500, 5_000, 6_500],
+    ];
+    await vault.write.setScenarios([scenarios], { account: alice.account });
+    assert.equal(await vault.read.scenariosSet(), true);
+    assert.ok((await vault.read.scenariosUpdatedAt()) > 0n);
+    assert.deepEqual(await vault.read.getScenarios(), scenarios);
+    assert.deepEqual(await vault.read.getScenario([1n]), scenarios[1]);
+
+    await vault.write.setConcentrationThreshold([5_000], { account: alice.account });
+    assert.equal(await vault.read.concentrationThresholdBps(), 5_000);
+
+    await assert.rejects(() => vault.write.setPrices([[1n, 2n, 3n]], { account: bob.account }), /Unauthorized/);
+    await assert.rejects(() => vault.write.setScenarios([scenarios], { account: bob.account }), /Unauthorized/);
+    await assert.rejects(
+      () => vault.write.setConcentrationThreshold([3_000], { account: bob.account }),
+      /Unauthorized/,
+    );
+  });
+
+  void it('validates prices, scenarios, and threshold inputs', async function () {
+    const vault = await deployVault();
+
+    await assert.rejects(
+      () => vault.write.setPrices([[100n, 200n]], { account: alice.account }),
+      /InvalidPricesLength/,
+    );
+    await assert.rejects(() => vault.write.setPrices([[100n, 0n, 200n]], { account: alice.account }), /ZeroPrice/);
+
+    await assert.rejects(
+      () =>
+        vault.write.setScenarios(
+          [
+            [
+              [1_000, 1_000, 1_000],
+              [2_000, 2_000, 2_000],
+            ],
+          ],
+          { account: alice.account },
+        ),
+      /InvalidScenarioCount/,
+    );
+    await assert.rejects(
+      () =>
+        vault.write.setScenarios(
+          [
+            [
+              [1_000, 1_000],
+              [2_000, 2_000, 2_000],
+              [3_000, 3_000, 3_000],
+            ],
+          ],
+          { account: alice.account },
+        ),
+      /InvalidScenarioLength/,
+    );
+    await assert.rejects(
+      () =>
+        vault.write.setScenarios(
+          [
+            [
+              [1_000, 10_001, 1_000],
+              [2_000, 2_000, 2_000],
+              [3_000, 3_000, 3_000],
+            ],
+          ],
+          { account: alice.account },
+        ),
+      /InvalidScenarioShock/,
+    );
+
+    await assert.rejects(() => vault.read.getScenario([3n]), /InvalidScenarioId/);
+    await assert.rejects(
+      () => vault.write.setConcentrationThreshold([10_001], { account: alice.account }),
+      /InvalidConcentrationThreshold/,
+    );
+  });
+
+  void it('enforces prerequisites for computeRisk and checkConcentration', async function () {
+    const vault = await deployVault();
+
+    await assert.rejects(() => vault.write.computeRisk({ account: alice.account }), /NoHoldingsSubmitted/);
+    await assert.rejects(
+      () => vault.write.checkConcentration([4_000], { account: alice.account }),
+      /NoHoldingsSubmitted/,
+    );
+
+    const encrypted = await encryptAmounts(vault.address, alice.account.address, [10n, 10n, 10n]);
+    await vault.write.submitHoldings([encrypted.encryptedValues, encrypted.inputProof], { account: alice.account });
+
+    await assert.rejects(() => vault.write.computeRisk({ account: alice.account }), /PricesNotSet/);
+    await assert.rejects(() => vault.write.checkConcentration([4_000], { account: alice.account }), /PricesNotSet/);
+
+    await vault.write.setPrices([[100_000_000n, 200_000_000n, 300_000_000n]], { account: alice.account });
+    await assert.rejects(() => vault.write.computeRisk({ account: alice.account }), /ScenariosNotSet/);
+    await assert.rejects(
+      () => vault.write.checkConcentration([10_001], { account: alice.account }),
+      /InvalidConcentrationThreshold/,
+    );
+  });
+
+  void it('computes encrypted portfolio value, three stress-test losses, and concentration privately', async function () {
+    const vault = await deployVault();
+    // Alice holds: 10 NVDAB @ $100 = $1,000; 2 AAPLB @ $200 = $400; 1 TSLAB @ $600 = $600. Total = $2,000.
+    // Scaled by 1e6: NVDAB=1e9, AAPLB=4e8, TSLAB=6e8, total=2e9 (50% / 20% / 30%).
+    const amounts = [10n, 2n, 1n] as const;
+    const prices = [100_000_000n, 200_000_000n, 600_000_000n] as const;
+    const scenarios = [
+      [1_000, 0, 2_000], // loss = (1e9 * 1000 + 6e8 * 2000) / 10000 = 2.2e8 ($220)
+      [3_000, 2_500, 5_000], // loss = (1e9 * 3000 + 4e8 * 2500 + 6e8 * 5000) / 10000 = 7e8 ($700)
+      [10_000, 10_000, 10_000], // full wipeout = 2e9 ($2,000)
+    ];
+
+    await vault.write.setPrices([[...prices]], { account: alice.account });
+    await vault.write.setScenarios([scenarios], { account: alice.account });
+
+    const encrypted = await encryptAmounts(vault.address, alice.account.address, amounts);
+    await vault.write.submitHoldings([encrypted.encryptedValues, encrypted.inputProof], { account: alice.account });
+
+    const txHash = await vault.write.computeRisk({ account: alice.account });
+    const receipt = await publicClient.waitForTransactionReceipt({ hash: txHash });
+
+    const riskEvents = parseEventLogs({ abi: vault.abi, logs: receipt.logs, eventName: 'RiskComputed' });
+    assert.equal(riskEvents.length, 1);
+    assert.equal(riskEvents[0].args.owner.toLowerCase(), alice.account.address.toLowerCase());
+    assert.equal(riskEvents[0].args.thresholdBps, 4_000);
+
+    assert.equal(await vault.read.hasRiskReport([alice.account.address]), true);
+    assert.equal(await vault.read.hasConcentrationCheck([alice.account.address]), true);
+
+    const [valueHandle, lossHandles, concentratedHandle, thresholdBps, computedAt] = await vault.read.getRiskReport([
+      alice.account.address,
+    ]);
+    assert.equal(thresholdBps, 4_000);
+    assert.ok(computedAt > 0n);
+
+    const clearValue = await fhevm.helpers.decryptUint128({
+      euint128: valueHandle,
+      contractAddress: vault.address,
+      userAddress: alice.account.address,
+    });
+    assert.equal(clearValue, 2_000_000_000n);
+
+    const expectedLosses = [220_000_000n, 700_000_000n, 2_000_000_000n] as const;
+    for (let s = 0; s < 3; s++) {
+      const clearLoss = await fhevm.helpers.decryptUint128({
+        euint128: lossHandles[s],
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      });
+      assert.equal(clearLoss, expectedLosses[s]);
+    }
+
+    // NVDAB is 50% > default 40% threshold.
+    const clearConcentrated = await fhevm.helpers.decryptBool({
+      ebool: concentratedHandle,
+      contractAddress: vault.address,
+      userAddress: alice.account.address,
+    });
+    assert.equal(clearConcentrated, true);
+
+    // Bob cannot decrypt Alice's portfolio value, stress losses, or concentration flag.
+    await assert.rejects(() =>
+      fhevm.helpers.decryptUint128({
+        euint128: valueHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+    await assert.rejects(() =>
+      fhevm.helpers.decryptUint128({
+        euint128: lossHandles[0],
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+    await assert.rejects(() =>
+      fhevm.helpers.decryptBool({
+        ebool: concentratedHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+  });
+
+  void it('checks encrypted concentration accurately across strict boundary and empty-portfolio cases', async function () {
+    const vault = await deployVault();
+    await vault.write.setPrices([[100_000_000n, 100_000_000n, 100_000_000n]], { account: alice.account });
+
+    // 70% / 20% / 10%
+    const encConcentrated = await encryptAmounts(vault.address, alice.account.address, [70n, 20n, 10n]);
+    await vault.write.submitHoldings([encConcentrated.encryptedValues, encConcentrated.inputProof], {
+      account: alice.account,
+    });
+
+    // Strictly above 69.99% => true
+    await vault.write.checkConcentration([6_999], { account: alice.account });
+    let [flagHandle, threshold] = await vault.read.getConcentrationResult([alice.account.address]);
+    assert.equal(threshold, 6_999);
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: flagHandle,
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      true,
+    );
+
+    // Exactly at 70.00% => false (strict >)
+    await vault.write.checkConcentration([7_000], { account: alice.account });
+    [flagHandle, threshold] = await vault.read.getConcentrationResult([alice.account.address]);
+    assert.equal(threshold, 7_000);
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: flagHandle,
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      false,
+    );
+
+    // Unauthorized address cannot decrypt concentration result.
+    await assert.rejects(() =>
+      fhevm.helpers.decryptBool({
+        ebool: flagHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+
+    // Balanced portfolio: 33.3% / 33.3% / 33.3%
+    const encBalanced = await encryptAmounts(vault.address, alice.account.address, [100n, 100n, 100n]);
+    await vault.write.submitHoldings([encBalanced.encryptedValues, encBalanced.inputProof], {
+      account: alice.account,
+    });
+    await vault.write.checkConcentration([4_000], { account: alice.account });
+    [flagHandle] = await vault.read.getConcentrationResult([alice.account.address]);
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: flagHandle,
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      false,
+    );
+
+    await vault.write.checkConcentration([3_300], { account: alice.account });
+    [flagHandle] = await vault.read.getConcentrationResult([alice.account.address]);
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: flagHandle,
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      true,
+    );
+
+    // Empty portfolio => false even at 0% threshold (no division by zero).
+    const encEmpty = await encryptAmounts(vault.address, alice.account.address, [0n, 0n, 0n]);
+    await vault.write.submitHoldings([encEmpty.encryptedValues, encEmpty.inputProof], { account: alice.account });
+    await vault.write.checkConcentration([0], { account: alice.account });
+    [flagHandle] = await vault.read.getConcentrationResult([alice.account.address]);
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: flagHandle,
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      false,
+    );
+  });
+
+  void it('handles large holdings and prices in euint128 without overflowing uint64', async function () {
+    const vault = await deployVault();
+    // 10^12 * 10^9 = 10^21, well above uint64 max (~1.84 * 10^19) but safely inside uint128.
+    const amounts = [1_000_000_000_000n, 0n, 0n] as const;
+    const prices = [1_000_000_000n, 1_000_000_000n, 1_000_000_000n] as const;
+    const scenarios = [
+      [2_500, 0, 0],
+      [5_000, 0, 0],
+      [0, 0, 0],
+    ];
+
+    await vault.write.setPrices([[...prices]], { account: alice.account });
+    await vault.write.setScenarios([scenarios], { account: alice.account });
+
+    const encrypted = await encryptAmounts(vault.address, alice.account.address, amounts);
+    await vault.write.submitHoldings([encrypted.encryptedValues, encrypted.inputProof], { account: alice.account });
+    await vault.write.computeRisk({ account: alice.account });
+
+    const [valueHandle, lossHandles] = await vault.read.getRiskReport([alice.account.address]);
+    assert.equal(
+      await fhevm.helpers.decryptUint128({
+        euint128: valueHandle,
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      1_000_000_000_000_000_000_000n,
+    );
+    assert.equal(
+      await fhevm.helpers.decryptUint128({
+        euint128: lossHandles[0],
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      250_000_000_000_000_000_000n,
+    );
+    assert.equal(
+      await fhevm.helpers.decryptUint128({
+        euint128: lossHandles[2],
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      0n,
+    );
+  });
 });
