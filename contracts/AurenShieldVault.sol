@@ -1,18 +1,21 @@
 // SPDX-License-Identifier: BSD-3-Clause-Clear
 pragma solidity ^0.8.24;
 
-import {FHE, ebool, euint64, euint128, externalEuint64} from "@fhevm/solidity/lib/FHE.sol";
+import {FHE, ebool, euint64, euint128, externalEuint64, externalEuint128} from "@fhevm/solidity/lib/FHE.sol";
 import {ZamaMultiChainConfig} from "@fhevm/solidity/config/ZamaConfig.sol";
 
 /// @title AUREN Shield Encrypted Vault
 /// @notice Stores per-user portfolio holdings as encrypted `euint64` amounts using Zama FHEVM,
-///         combines them with public asset prices and stress-test scenarios, and computes
-///         encrypted portfolio value, stress-test losses, and concentration checks.
-/// @dev Milestones through Day 7 (Dec 26):
+///         combines them with public asset prices and stress-test scenarios, computes encrypted
+///         portfolio value, stress-test losses, concentration checks, and risk-limit checks,
+///         and lets owners selectively share ONLY the yes/no limit outcome via Risk Pass.
+/// @dev Milestones through Day 14 (Jan 2):
 ///      - Day 4 (Dec 23): `submitHoldings` encrypted vault storage.
 ///      - Day 5 (Dec 24): `setPrices` and `setScenarios` public market/scenario inputs.
 ///      - Day 6 (Dec 25): `computeRisk` (part 1) encrypted portfolio value and 3 stress-test losses.
 ///      - Day 7 (Dec 26): encrypted concentration check (`position_i / total > X%`) without division.
+///      - Day 8 (Dec 27): `setLimit` and encrypted limit check returning yes/no (`ebool`).
+///      - Day 9 (Dec 28): `grantRiskPass` sharing only the encrypted yes/no handle with a verifier.
 contract AurenShieldVault is ZamaMultiChainConfig {
     /// @notice Maximum number of assets a vault instance can track to keep FHE operations bounded.
     uint256 public constant MAX_ASSETS = 16;
@@ -45,6 +48,20 @@ contract AurenShieldVault is ZamaMultiChainConfig {
         uint16 thresholdBps;
         uint64 checkedAt;
         bool exists;
+    }
+
+    /// @notice Encrypted risk-limit check result (`true` iff all 3 stress-test losses <= maxLossLimit).
+    struct LimitCheck {
+        ebool isWithinLimit;
+        uint64 checkedAt;
+        bool exists;
+    }
+
+    /// @notice Snapshot of a Risk Pass granted by a portfolio owner to a verifier address.
+    struct RiskPassGrant {
+        ebool resultHandle;
+        uint64 grantedAt;
+        bool active;
     }
 
     /// @notice Thrown when a caller without owner privileges invokes an admin function.
@@ -98,6 +115,18 @@ contract AurenShieldVault is ZamaMultiChainConfig {
     /// @notice Thrown when `computeRisk` runs before stress-test scenarios are set.
     error ScenariosNotSet();
 
+    /// @notice Thrown when a limit check runs before the caller sets an encrypted risk limit.
+    error LimitNotSet(address account);
+
+    /// @notice Thrown when a limit check runs before the caller computes a risk report.
+    error RiskReportNotComputed(address account);
+
+    /// @notice Thrown when `grantRiskPass` runs before a limit check result exists.
+    error LimitCheckNotComputed(address account);
+
+    /// @notice Thrown when `grantRiskPass` or `revokeRiskPass` receives the zero address.
+    error InvalidVerifier(address verifier);
+
     /// @notice Emitted when an account submits or replaces its encrypted holdings.
     /// @dev Intentionally excludes all holding values so no portfolio information leaks in logs.
     event HoldingsSubmitted(address indexed owner, uint256 assetCount, uint64 updatedAt);
@@ -119,6 +148,21 @@ contract AurenShieldVault is ZamaMultiChainConfig {
     /// @notice Emitted when an account runs an encrypted concentration check.
     /// @dev Intentionally excludes the encrypted boolean outcome.
     event ConcentrationChecked(address indexed owner, uint16 thresholdBps, uint64 checkedAt);
+
+    /// @notice Emitted when an account sets or updates its encrypted max-loss risk limit.
+    /// @dev Intentionally excludes the encrypted limit value.
+    event LimitSet(address indexed owner, uint64 updatedAt);
+
+    /// @notice Emitted when an account evaluates whether all stress-test losses are within its limit.
+    /// @dev Intentionally excludes the encrypted yes/no outcome.
+    event LimitChecked(address indexed owner, uint64 checkedAt);
+
+    /// @notice Emitted when a portfolio owner grants a verifier access to the yes/no Risk Pass handle.
+    /// @dev Intentionally excludes the encrypted yes/no outcome.
+    event RiskPassGranted(address indexed owner, address indexed verifier, uint64 grantedAt);
+
+    /// @notice Emitted when a portfolio owner marks a Risk Pass grant inactive in the registry.
+    event RiskPassRevoked(address indexed owner, address indexed verifier, uint64 revokedAt);
 
     /// @notice Vault administrator permitted to update public prices, scenarios, and default threshold.
     address public owner;
@@ -144,6 +188,13 @@ contract AurenShieldVault is ZamaMultiChainConfig {
 
     mapping(address => RiskReport) private _riskReports;
     mapping(address => ConcentrationCheck) private _concentrationChecks;
+
+    mapping(address => euint128) private _riskLimits;
+    mapping(address => bool) private _hasLimit;
+    mapping(address => uint64) private _limitUpdatedAt;
+    mapping(address => LimitCheck) private _limitChecks;
+
+    mapping(address => mapping(address => RiskPassGrant)) private _riskPassGrants;
 
     modifier onlyOwner() {
         if (msg.sender != owner) {
@@ -370,6 +421,84 @@ contract AurenShieldVault is ZamaMultiChainConfig {
 
         emit RiskComputed(msg.sender, thresholdBps, computedAt);
         emit ConcentrationChecked(msg.sender, thresholdBps, computedAt);
+
+        if (_hasLimit[msg.sender]) {
+            _evaluateLimit(msg.sender);
+        }
+    }
+
+    /// @notice Stores or replaces the caller's encrypted max-loss risk limit (scaled like `portfolioValue`).
+    /// @dev If the caller already has a computed risk report, also refreshes their encrypted limit check.
+    /// @param encryptedMaxLoss Encrypted maximum acceptable loss across all 3 stress-test scenarios.
+    /// @param inputProof ZK input proof binding `encryptedMaxLoss` to `(this, msg.sender)`.
+    function setLimit(externalEuint128 encryptedMaxLoss, bytes calldata inputProof) external {
+        euint128 maxLoss = FHE.fromExternal(encryptedMaxLoss, inputProof);
+        _riskLimits[msg.sender] = maxLoss;
+
+        // Only this contract and the portfolio owner may compute with or decrypt the limit.
+        FHE.allowThis(maxLoss);
+        FHE.allow(maxLoss, msg.sender);
+
+        uint64 updatedAt = uint64(block.timestamp);
+        _hasLimit[msg.sender] = true;
+        _limitUpdatedAt[msg.sender] = updatedAt;
+
+        emit LimitSet(msg.sender, updatedAt);
+
+        if (_riskReports[msg.sender].exists) {
+            _evaluateLimit(msg.sender);
+        }
+    }
+
+    /// @notice Evaluates whether all three stress-test losses are within the caller's encrypted limit.
+    /// @dev Returns encrypted `true` iff `loss[0] <= limit && loss[1] <= limit && loss[2] <= limit`.
+    /// @return isWithinLimit Encrypted boolean authorized only for this contract and `msg.sender`.
+    function checkLimit() external returns (ebool isWithinLimit) {
+        if (!_hasLimit[msg.sender]) {
+            revert LimitNotSet(msg.sender);
+        }
+        if (!_riskReports[msg.sender].exists) {
+            revert RiskReportNotComputed(msg.sender);
+        }
+        return _evaluateLimit(msg.sender);
+    }
+
+    /// @notice Grants `verifier` read/decryption access to ONLY the caller's current yes/no limit check.
+    /// @dev Never grants ACL access to holdings, prices, risk limits, portfolio value, stress losses,
+    ///      or concentration flags. Re-call `grantRiskPass` after recomputing risk to share the new handle.
+    /// @param verifier Address (e.g., lender) authorized to decrypt the yes/no Risk Pass boolean.
+    function grantRiskPass(address verifier) external {
+        if (verifier == address(0)) {
+            revert InvalidVerifier(verifier);
+        }
+        LimitCheck storage limitCheck = _limitChecks[msg.sender];
+        if (!limitCheck.exists) {
+            revert LimitCheckNotComputed(msg.sender);
+        }
+
+        ebool resultHandle = limitCheck.isWithinLimit;
+        FHE.allow(resultHandle, verifier);
+
+        uint64 grantedAt = uint64(block.timestamp);
+        _riskPassGrants[msg.sender][verifier] = RiskPassGrant({
+            resultHandle: resultHandle,
+            grantedAt: grantedAt,
+            active: true
+        });
+
+        emit RiskPassGranted(msg.sender, verifier, grantedAt);
+    }
+
+    /// @notice Marks an existing Risk Pass registry entry as inactive for `verifier`.
+    /// @dev Note: Zama FHEVM ACL permissions on historical ciphertext handles are immutable once granted.
+    ///      Deactivating prevents this contract from surfacing the old handle as active, while newly
+    ///      computed limit checks produce fresh handles that `verifier` cannot decrypt.
+    function revokeRiskPass(address verifier) external {
+        if (verifier == address(0)) {
+            revert InvalidVerifier(verifier);
+        }
+        _riskPassGrants[msg.sender][verifier].active = false;
+        emit RiskPassRevoked(msg.sender, verifier, uint64(block.timestamp));
     }
 
     /// @notice Checks whether any single position strictly exceeds `thresholdBps` of the caller's
@@ -522,6 +651,70 @@ contract AurenShieldVault is ZamaMultiChainConfig {
     ) external view returns (ebool isConcentrated, uint16 thresholdBps, uint64 checkedAt) {
         ConcentrationCheck storage result = _concentrationChecks[account];
         return (result.isConcentrated, result.thresholdBps, result.checkedAt);
+    }
+
+    /// @notice Returns whether `account` has configured an encrypted risk limit.
+    function hasLimit(address account) external view returns (bool) {
+        return _hasLimit[account];
+    }
+
+    /// @notice Returns the block timestamp of `account`'s latest risk limit update, or `0` if none.
+    function limitUpdatedAt(address account) external view returns (uint64) {
+        return _limitUpdatedAt[account];
+    }
+
+    /// @notice Returns the encrypted risk-limit handle for `account` (owner-only decryption).
+    function getLimit(address account) external view returns (euint128) {
+        return _riskLimits[account];
+    }
+
+    /// @notice Returns whether `account` has an evaluated encrypted limit check result.
+    function hasLimitCheck(address account) external view returns (bool) {
+        return _limitChecks[account].exists;
+    }
+
+    /// @notice Returns the encrypted yes/no limit check handle and timestamp for `account`.
+    function getLimitCheck(address account) external view returns (ebool isWithinLimit, uint64 checkedAt) {
+        LimitCheck storage result = _limitChecks[account];
+        return (result.isWithinLimit, result.checkedAt);
+    }
+
+    /// @notice Returns whether `portfolioOwner` currently has an active Risk Pass grant for `verifier`.
+    function hasRiskPass(address portfolioOwner, address verifier) external view returns (bool) {
+        return _riskPassGrants[portfolioOwner][verifier].active;
+    }
+
+    /// @notice Returns the encrypted yes/no Risk Pass handle granted by `portfolioOwner` to `verifier`.
+    /// @dev Only `portfolioOwner` and `verifier` (if granted via `grantRiskPass`) can decrypt the handle.
+    function getRiskPass(
+        address portfolioOwner,
+        address verifier
+    ) external view returns (ebool isWithinLimit, uint64 grantedAt, bool active) {
+        RiskPassGrant storage grant = _riskPassGrants[portfolioOwner][verifier];
+        return (grant.resultHandle, grant.grantedAt, grant.active);
+    }
+
+    /// @dev Evaluates `(loss[0] <= limit) && (loss[1] <= limit) && (loss[2] <= limit)` privately.
+    function _evaluateLimit(address account) internal returns (ebool isWithinLimit) {
+        euint128 limit = _riskLimits[account];
+        euint128[SCENARIO_COUNT] storage losses = _riskReports[account].stressLosses;
+
+        isWithinLimit = FHE.asEbool(true);
+        for (uint256 s = 0; s < SCENARIO_COUNT; ) {
+            ebool scenarioWithin = FHE.le(losses[s], limit);
+            isWithinLimit = FHE.and(isWithinLimit, scenarioWithin);
+            unchecked {
+                ++s;
+            }
+        }
+
+        FHE.allowThis(isWithinLimit);
+        FHE.allow(isWithinLimit, account);
+
+        uint64 checkedAt = uint64(block.timestamp);
+        _limitChecks[account] = LimitCheck({isWithinLimit: isWithinLimit, checkedAt: checkedAt, exists: true});
+
+        emit LimitChecked(account, checkedAt);
     }
 
     /// @dev Computes encrypted position values (`holding_i * price_i`) and their sum in `euint128`.

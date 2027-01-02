@@ -10,7 +10,7 @@ void describe('AurenShieldVault', async function () {
   const connection = await network.create();
   const { fhevm, viem } = connection;
   const publicClient = await viem.getPublicClient();
-  const [alice, bob] = await viem.getWalletClients();
+  const [alice, bob, charlie] = await viem.getWalletClients();
 
   async function deployVault(symbols: readonly string[] = DEFAULT_SYMBOLS) {
     return viem.deployContract('AurenShieldVault', [[...symbols]]);
@@ -461,6 +461,207 @@ void describe('AurenShieldVault', async function () {
       }),
       false,
     );
+  });
+
+  void it('enforces prerequisites for checkLimit, grantRiskPass, and revokeRiskPass', async function () {
+    const vault = await deployVault();
+
+    await assert.rejects(() => vault.write.checkLimit({ account: alice.account }), /LimitNotSet/);
+    await assert.rejects(
+      () => vault.write.grantRiskPass([bob.account.address], { account: alice.account }),
+      /LimitCheckNotComputed/,
+    );
+    await assert.rejects(
+      () => vault.write.grantRiskPass(['0x0000000000000000000000000000000000000000'], { account: alice.account }),
+      /InvalidVerifier/,
+    );
+    await assert.rejects(
+      () => vault.write.revokeRiskPass(['0x0000000000000000000000000000000000000000'], { account: alice.account }),
+      /InvalidVerifier/,
+    );
+
+    const encLimit = await fhevm.client.encryptValue({
+      value: { type: 'euint128', value: 500_000_000n },
+      contractAddress: vault.address,
+      userAddress: alice.account.address,
+    });
+    await vault.write.setLimit([encLimit.encryptedValue, encLimit.inputProof], { account: alice.account });
+    assert.equal(await vault.read.hasLimit([alice.account.address]), true);
+    assert.equal(await vault.read.hasLimitCheck([alice.account.address]), false);
+
+    await assert.rejects(() => vault.write.checkLimit({ account: alice.account }), /RiskReportNotComputed/);
+  });
+
+  void it('evaluates encrypted limit checks and enforces Risk Pass ACL for owner, lender, and stranger', async function () {
+    const vault = await deployVault();
+    // Alice: 10 NVDAB @ $100 = $1,000; 2 AAPLB @ $200 = $400; 1 TSLAB @ $600 = $600 (Total = $2,000).
+    const amounts = [10n, 2n, 1n] as const;
+    const prices = [100_000_000n, 200_000_000n, 600_000_000n] as const;
+    // Scenario losses: 220M ($220), 700M ($700), 900M ($900). Worst loss = 900_000_000.
+    const scenarios = [
+      [1_000, 0, 2_000],
+      [3_000, 2_500, 5_000],
+      [4_000, 5_000, 5_000],
+    ];
+
+    await vault.write.setPrices([[...prices]], { account: alice.account });
+    await vault.write.setScenarios([scenarios], { account: alice.account });
+    const encHoldings = await encryptAmounts(vault.address, alice.account.address, amounts);
+    await vault.write.submitHoldings([encHoldings.encryptedValues, encHoldings.inputProof], { account: alice.account });
+
+    // Set limit first (exact boundary = 900_000_000 => should be UNDER limit: YES), then computeRisk.
+    const encExactLimit = await fhevm.client.encryptValue({
+      value: { type: 'euint128', value: 900_000_000n },
+      contractAddress: vault.address,
+      userAddress: alice.account.address,
+    });
+    await vault.write.setLimit([encExactLimit.encryptedValue, encExactLimit.inputProof], { account: alice.account });
+    await vault.write.computeRisk({ account: alice.account });
+
+    assert.equal(await vault.read.hasLimitCheck([alice.account.address]), true);
+    const [withinHandle] = await vault.read.getLimitCheck([alice.account.address]);
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: withinHandle,
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      true,
+    );
+
+    // Before grantRiskPass, neither Bob (lender) nor Charlie (stranger) can decrypt the yes/no result.
+    await assert.rejects(() =>
+      fhevm.helpers.decryptBool({
+        ebool: withinHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+
+    // Grant Risk Pass to Bob (lender).
+    const grantTx = await vault.write.grantRiskPass([bob.account.address], { account: alice.account });
+    const grantReceipt = await publicClient.waitForTransactionReceipt({ hash: grantTx });
+    const grantEvents = parseEventLogs({ abi: vault.abi, logs: grantReceipt.logs, eventName: 'RiskPassGranted' });
+    assert.equal(grantEvents.length, 1);
+    assert.equal(grantEvents[0].args.owner.toLowerCase(), alice.account.address.toLowerCase());
+    assert.equal(grantEvents[0].args.verifier.toLowerCase(), bob.account.address.toLowerCase());
+
+    assert.equal(await vault.read.hasRiskPass([alice.account.address, bob.account.address]), true);
+    assert.equal(await vault.read.hasRiskPass([alice.account.address, charlie.account.address]), false);
+
+    const [bobPassHandle, grantedAt, active] = await vault.read.getRiskPass([
+      alice.account.address,
+      bob.account.address,
+    ]);
+    assert.equal(active, true);
+    assert.ok(grantedAt > 0n);
+
+    // Granted lender (Bob) CAN decrypt the yes/no Risk Pass boolean.
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: bobPassHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+      true,
+    );
+
+    // Granted lender (Bob) CANNOT decrypt holdings, risk limit, value, stress losses, or concentration.
+    const aliceHoldings = await vault.read.getHoldings([alice.account.address]);
+    const aliceLimitHandle = await vault.read.getLimit([alice.account.address]);
+    const [aliceValueHandle, aliceLossHandles, aliceConcentratedHandle] = await vault.read.getRiskReport([
+      alice.account.address,
+    ]);
+
+    await assert.rejects(() =>
+      fhevm.helpers.decryptUint64({
+        euint64: aliceHoldings[0],
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+    await assert.rejects(() =>
+      fhevm.helpers.decryptUint128({
+        euint128: aliceLimitHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+    await assert.rejects(() =>
+      fhevm.helpers.decryptUint128({
+        euint128: aliceValueHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+    await assert.rejects(() =>
+      fhevm.helpers.decryptUint128({
+        euint128: aliceLossHandles[2],
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+    await assert.rejects(() =>
+      fhevm.helpers.decryptBool({
+        ebool: aliceConcentratedHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+
+    // Stranger (Charlie) CANNOT decrypt the Risk Pass handle granted to Bob.
+    await assert.rejects(() =>
+      fhevm.helpers.decryptBool({
+        ebool: bobPassHandle,
+        contractAddress: vault.address,
+        userAddress: charlie.account.address,
+      }),
+    );
+
+    // Lower limit by 1 unit (899_999_999 < 900_000_000) => automatically refreshes limit check to NO.
+    const encTightLimit = await fhevm.client.encryptValue({
+      value: { type: 'euint128', value: 899_999_999n },
+      contractAddress: vault.address,
+      userAddress: alice.account.address,
+    });
+    await vault.write.setLimit([encTightLimit.encryptedValue, encTightLimit.inputProof], { account: alice.account });
+
+    const [newWithinHandle] = await vault.read.getLimitCheck([alice.account.address]);
+    assert.notEqual(newWithinHandle, withinHandle);
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: newWithinHandle,
+        contractAddress: vault.address,
+        userAddress: alice.account.address,
+      }),
+      false,
+    );
+
+    // Bob is NOT automatically authorized on the new handle until Alice re-grants Risk Pass.
+    await assert.rejects(() =>
+      fhevm.helpers.decryptBool({
+        ebool: newWithinHandle,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+    );
+
+    // Re-granting lets Bob see the updated NO result; revoking marks it inactive.
+    await vault.write.grantRiskPass([bob.account.address], { account: alice.account });
+    const [updatedBobPass] = await vault.read.getRiskPass([alice.account.address, bob.account.address]);
+    assert.equal(
+      await fhevm.helpers.decryptBool({
+        ebool: updatedBobPass,
+        contractAddress: vault.address,
+        userAddress: bob.account.address,
+      }),
+      false,
+    );
+
+    await vault.write.revokeRiskPass([bob.account.address], { account: alice.account });
+    assert.equal(await vault.read.hasRiskPass([alice.account.address, bob.account.address]), false);
+    const [, , activeAfterRevoke] = await vault.read.getRiskPass([alice.account.address, bob.account.address]);
+    assert.equal(activeAfterRevoke, false);
   });
 
   void it('handles large holdings and prices in euint128 without overflowing uint64', async function () {

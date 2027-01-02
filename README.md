@@ -4,7 +4,7 @@ Private portfolio risk engine on BNB Chain built with [Zama FHEVM](https://docs.
 
 > Know your risk. Prove your risk. Never reveal your portfolio.
 
-## Build progress (through Day 7 / Dec 26)
+## Build progress (through Day 14 / Jan 2)
 
 - **Day 1 (Dec 20) — Setup:** Repository initialized from Zama's Hardhat 3 FHEVM template (`@fhevm/solidity`, `@fhevm/sdk`, `@fhevm/hardhat-plugin-v3`). Claiming tBNB is done manually in your wallet via faucet.
 - **Day 2 (Dec 21) — Hello-world encrypted contract:** `contracts/FHECounter.sol` and `bscTestnet` (chain ID `97`) network configuration in `hardhat.config.ts`.
@@ -12,7 +12,11 @@ Private portfolio risk engine on BNB Chain built with [Zama FHEVM](https://docs.
 - **Day 4 (Dec 23) — Encrypted vault:** `contracts/AurenShieldVault.sol` stores per-user encrypted portfolio holdings (`euint64`) via `submitHoldings(externalEuint64[], bytes)` with strict ACL (`FHE.allowThis` and `FHE.allow(amount, msg.sender)`).
 - **Day 5 (Dec 24) — Public prices & stress scenarios:** Owner-gated `setPrices(uint64[])` (scaled by `PRICE_SCALE = 1e6`) and `setScenarios(uint16[][])` (3 drawdown vectors in basis points), plus the Binance public API fetcher (`scripts/fetch-prices.ts`, `scripts/lib/binance-prices.ts`) and `vault push-prices` task.
 - **Day 6 (Dec 25) — `computeRisk` part 1:** Encrypted `euint128` portfolio value (`sum(holding_i * price_i)`) and 3 stress-test losses (`sum(value_i * shock_s_i) / 10_000`) computed privately with owner-only ACL decryption.
-- **Day 7 (Dec 26) — Encrypted concentration check & tests:** Division-free encrypted comparison (`position_i * 10_000 > totalValue * thresholdBps`) exposed via both `computeRisk()` (against default `concentrationThresholdBps`, initialized to `4000` = 40%) and `checkConcentration(uint16 thresholdBps)`, with comprehensive unit tests covering normal, strict-boundary, empty-portfolio, large-value (`euint128`), and unauthorized-decryption cases.
+- **Day 7 (Dec 26) — Encrypted concentration check & tests:** Division-free encrypted comparison (`position_i * 10_000 > totalValue * thresholdBps`) exposed via both `computeRisk()` and `checkConcentration(uint16 thresholdBps)`.
+- **Day 8 (Dec 27) — Encrypted risk limit:** `setLimit(externalEuint128, bytes)` and `checkLimit()` evaluate `(loss[0] <= limit) && (loss[1] <= limit) && (loss[2] <= limit)` privately, returning an encrypted `ebool` (`YES / NO`). Auto-refreshes regardless of whether `setLimit` or `computeRisk` is called first.
+- **Day 9 (Dec 28) — Risk Pass & access tests:** `grantRiskPass(address verifier)` authorizes a lender/verifier on **only** the yes/no `ebool` handle (never holdings, limits, value, losses, or concentration), plus `revokeRiskPass`. Tested for owner, granted verifier, stranger, and stale-handle rotation.
+- **Day 10 (Dec 29) — BSC Testnet deploy & BscScan verify setup:** Configured `chainDescriptors` for chain ID `97` in `hardhat.config.ts`, `npm run verify:bsc-testnet`, `npm run export:abi` (`scripts/export-frontend.ts`), and full step-by-step instructions in [`docs/deployment.md`](docs/deployment.md).
+- **Days 11–14 (Dec 30–Jan 2) — AUREN Shield frontend (`frontend/`):** React + Vite + `viem` + `@fhevm/sdk` app featuring wallet connect & BNB Testnet switching, browser-side `euint64` / `euint128` encryption, end-to-end Submit Holdings flow, plain-language error handling, owner decryption dashboard (portfolio value, 3 stress-test losses, concentration, holdings, and limit status), Risk Pass grant/verifier view, and owner setup panel.
 
 ## Requirements
 
@@ -68,6 +72,27 @@ npx hardhat --network localhost vault compute-risk <ADDRESS>
 
 # Run an ad-hoc encrypted concentration check (4000 bps = 40%)
 npx hardhat --network localhost vault check-concentration <ADDRESS> 4000
+
+# Encrypt and store a max stress-test loss risk limit (scaled like portfolioValue)
+npx hardhat --network localhost vault set-limit <ADDRESS> 1000000000
+
+# Grant a verifier (lender) access to ONLY your yes/no Risk Pass
+npx hardhat --network localhost vault grant-risk-pass <ADDRESS> <VERIFIER_ADDRESS>
+npx hardhat --network localhost vault verify-risk-pass <ADDRESS> <OWNER_ADDRESS> --verifierIndex 1
+```
+
+## Frontend web app (`frontend/`)
+
+```bash
+npm --prefix frontend install
+npm run export:abi
+npm run frontend:dev
+```
+
+Build for production:
+
+```bash
+npm run frontend:build
 ```
 
 ## Deploy to BNB Testnet (chain ID 97)

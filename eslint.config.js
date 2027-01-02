@@ -5,7 +5,15 @@ const typescriptFiles = ['hardhat.config.ts', 'ignition/**/*.ts', 'scripts/**/*.
 
 export default [
   {
-    ignores: ['artifacts/**', 'cache/**', 'dist/**', 'ignition/deployments/**', 'node_modules/**', '**/*.js'],
+    ignores: [
+      'artifacts/**',
+      'cache/**',
+      'dist/**',
+      'frontend/**',
+      'ignition/deployments/**',
+      'node_modules/**',
+      '**/*.js',
+    ],
   },
   { ...eslint.configs.recommended, files: typescriptFiles },
   ...tseslint.configs.strictTypeChecked.map((config) => ({ ...config, files: typescriptFiles })),

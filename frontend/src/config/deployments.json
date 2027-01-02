@@ -1,0 +1,8 @@
+{
+  "bscTestnetVault": "",
+  "localhostVault": "",
+  "defaultSymbols": ["NVDAB", "AAPLB", "TSLAB", "MSFTB", "GOOGB"],
+  "relayerUrl": "https://relayer.testnet.zama.org",
+  "bscTestnetChainId": 97,
+  "localhostChainId": 31337
+}

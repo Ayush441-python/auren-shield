@@ -93,6 +93,30 @@ const templateTasks: HardhatPlugin = definePlugin({
       })
       .setAction(() => import('./actions/check-concentration.js'))
       .build(),
+    task(['vault', 'set-limit'], 'Encrypts and stores your max stress-test loss risk limit')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addPositionalArgument({
+        name: 'maxLoss',
+        description: 'Non-negative integer max loss scaled like portfolioValue (e.g. 1e6 per USD per share)',
+      })
+      .setAction(() => import('./actions/set-limit.js'))
+      .build(),
+    task(['vault', 'grant-risk-pass'], 'Grants a verifier address access to ONLY your yes/no Risk Pass')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addPositionalArgument({ name: 'verifier', description: 'Verifier (lender) address' })
+      .setAction(() => import('./actions/grant-risk-pass.js'))
+      .build(),
+    task(['vault', 'verify-risk-pass'], 'Decrypts a granted yes/no Risk Pass as the verifier')
+      .addPositionalArgument({ name: 'address', description: 'The deployed AurenShieldVault address' })
+      .addPositionalArgument({ name: 'owner', description: 'Portfolio owner address' })
+      .addOption({
+        name: 'verifierIndex',
+        description: 'Wallet index to decrypt as (defaults to 0)',
+        type: ArgumentType.INT,
+        defaultValue: 0,
+      })
+      .setAction(() => import('./actions/verify-risk-pass.js'))
+      .build(),
   ],
 });
 

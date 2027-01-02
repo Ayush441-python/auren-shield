@@ -53,4 +53,16 @@ export default defineConfig({
       apiKey: configVariable('ETHERSCAN_API_KEY'),
     },
   },
+  chainDescriptors: {
+    97: {
+      name: 'BSC Testnet',
+      blockExplorers: {
+        etherscan: {
+          name: 'BscScan Testnet',
+          url: 'https://testnet.bscscan.com',
+          apiUrl: 'https://api.etherscan.io/v2/api',
+        },
+      },
+    },
+  },
 });
